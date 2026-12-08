@@ -181,6 +181,10 @@ else:
         "PikaH3FlexBlocks",
         "PikaH3FlexModularPipeline",
     ]
+    _import_structure["vimoo"] = [
+        "VimooBlocks",
+        "VimooModularPipeline",
+    ]
     _import_structure["z_image"] = [
         "ZImageAutoBlocks",
         "ZImageModularPipeline",
@@ -304,6 +308,7 @@ if TYPE_CHECKING or DIFFUSERS_SLOW_IMPORT:
         from .stable_diffusion_3 import StableDiffusion3AutoBlocks, StableDiffusion3ModularPipeline
         from .stable_diffusion_xl import StableDiffusionXLAutoBlocks, StableDiffusionXLModularPipeline
         from .step_callback import insert_step_callback
+        from .vimoo import VimooBlocks, VimooModularPipeline
         from .wan import (
             Wan22Blocks,
             Wan22Image2VideoBlocks,

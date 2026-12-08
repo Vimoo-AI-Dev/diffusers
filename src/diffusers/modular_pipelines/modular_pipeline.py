@@ -223,6 +223,7 @@ MODULAR_PIPELINE_MAPPING = OrderedDict(
         ("pika-h3-flex", _create_default_map_fn("PikaH3FlexModularPipeline")),
         ("p-image-oss", _create_default_map_fn("PImageOSSModularPipeline")),
         ("ernie-image", _create_default_map_fn("ErnieImageModularPipeline")),
+        ("vimoo", _create_default_map_fn("VimooModularPipeline")),
     ]
 )
 
