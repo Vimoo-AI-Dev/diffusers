@@ -219,3 +219,95 @@ class TestVimooTransformer3DModelCompile(VimooTransformer3DModelTesterConfig, To
     @property
     def different_shapes_for_compilation(self):
         return [(4, 4), (4, 8), (8, 8)]
+
+
+class TestVimooHiddenMergeSplit(VimooTransformer3DModelTesterConfig):
+    @pytest.fixture
+    def model(self):
+        return (
+            self.model_class(
+                **self.get_init_dict(),
+                patch_architecture="hidden_merge_split",
+                rope_temporal_interpolation_mode="divide",
+            )
+            .to(torch_device)
+            .eval()
+        )
+
+    @torch.no_grad()
+    def test_partial_patches(self, model):
+        inputs = self.get_dummy_inputs(height=45, width=5)
+        actual = model(**inputs).sample
+        inputs["hidden_states"] = torch.nn.functional.pad(inputs["hidden_states"], (0, 1, 0, 1))
+        padded = model(**inputs).sample
+        assert padded.shape == (1, 4, 2, 46, 6)
+        torch.testing.assert_close(actual, padded[:, :, :, :45, :5])
+
+    def test_temporal_rope_divide(self, model):
+        grid = torch.empty(1, 9, 31, 2, 2)
+        cos, sin = model.rope(grid, fps=30.0)
+        angles = torch.arange(31, dtype=torch.float32) / (30 / 16)
+        torch.testing.assert_close(cos[:, 0], angles.cos(), atol=0, rtol=0)
+        torch.testing.assert_close(sin[:, 0], angles.sin(), atol=0, rtol=0)
+
+    @torch.no_grad()
+    def test_observed_first_frame_timesteps(self, model):
+        inputs = self.get_dummy_inputs(batch_size=2)
+        t = inputs["timestep"]
+        with pytest.raises(ValueError, match="observed_first_frame_timesteps"):
+            model(**inputs, observed_first_frame=True)
+        with pytest.raises(ValueError, match="observed_first_frame_timesteps"):
+            model(**inputs, observed_first_frame_timesteps=t)
+        with pytest.raises(ValueError, match="observed_first_frame_timesteps"):
+            model(**inputs, observed_first_frame=True, observed_first_frame_timesteps=torch.zeros(3))
+
+        baseline = model(**inputs).sample
+        times = torch.tensor([1.0, 500.0])
+        actual = model(**inputs, observed_first_frame=True, observed_first_frame_timesteps=times).sample
+        assert not torch.allclose(actual[0], baseline[0])
+        torch.testing.assert_close(actual[1], baseline[1], rtol=1e-5, atol=1e-5)
+        shared = model(**inputs, observed_first_frame=True, observed_first_frame_timesteps=times[0]).sample
+        torch.testing.assert_close(shared[0], actual[0], rtol=1e-5, atol=1e-5)
+
+    @torch.no_grad()
+    def test_vision_attention_mask(self, model):
+        inputs = self.get_dummy_inputs()
+        embeds = randn_tensor((1, 3, 8), generator=self.generator, device=torch_device)
+        mask = torch.tensor([[False, True, False]], device=torch_device)
+        with pytest.raises(ValueError, match="vision_attention_mask"):
+            model(**inputs, vision_attention_mask=mask)
+        with pytest.raises(ValueError, match="vision_attention_mask"):
+            model(**inputs, image_embeds=embeds, vision_attention_mask=mask[:, :1])
+        masked = model(**inputs, image_embeds=embeds, vision_attention_mask=mask).sample
+        expected = model(**inputs, image_embeds=embeds[:, 1:2]).sample
+        torch.testing.assert_close(masked, expected, rtol=1e-5, atol=1e-5)
+        assert not torch.allclose(masked, model(**inputs, image_embeds=embeds).sample)
+
+    def test_load_legacy_keys(self, model):
+        legacy_suffixes = {
+            "attn.to_out.weight": "attn.to_out.projection.weight",
+            "attn.to_out.0.weight": "attn.to_out.0.projection.weight",
+            "attn.to_add_out.weight": "attn.to_add_out.projection.weight",
+            "mlp.net.0.proj.weight": "mlp.in_proj.projection.weight",
+            "mlp.net.0.proj.bias": "mlp.in_proj.bias",
+            "mlp.net.2.weight": "mlp.out_proj.projection.weight",
+            "mlp.net.2.bias": "mlp.out_proj.bias",
+            "_mod.compact_bias": "_mod.linear.bias",
+        }
+        native = model.state_dict()
+        legacy = native.copy()
+        for key in native:
+            for suffix, old_suffix in legacy_suffixes.items():
+                if key.endswith(suffix):
+                    legacy[key.removesuffix(suffix) + old_suffix] = legacy.pop(key)
+                    break
+        loaded = self.model_class.from_config(model.config).to(torch_device)
+        for weights in (native, legacy):
+            original = weights.copy()
+            loaded.load_state_dict(weights, strict=True)
+            assert weights.keys() == original.keys()
+            assert all(weights[k] is v for k, v in original.items())
+            for key, value in loaded.state_dict().items():
+                torch.testing.assert_close(value, native[key], rtol=0, atol=0)
+        with pytest.raises(RuntimeError, match="Unexpected key"):
+            loaded.load_state_dict({**native, **legacy}, strict=True)

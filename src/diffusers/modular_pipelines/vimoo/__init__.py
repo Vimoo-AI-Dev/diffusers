@@ -22,7 +22,8 @@ except OptionalDependencyNotAvailable:
     _dummy_objects.update(get_objects_from_module(dummy_torch_and_transformers_objects))
 else:
     _import_structure["modular_blocks_vimoo"] = ["VimooBlocks"]
-    _import_structure["modular_pipeline"] = ["VimooModularPipeline"]
+    _import_structure["modular_blocks_vimoo_lite"] = ["VimooLiteBlocks"]
+    _import_structure["modular_pipeline"] = ["VimooLiteModularPipeline", "VimooModularPipeline"]
 
 if TYPE_CHECKING or DIFFUSERS_SLOW_IMPORT:
     try:
@@ -32,7 +33,8 @@ if TYPE_CHECKING or DIFFUSERS_SLOW_IMPORT:
         from ...utils.dummy_torch_and_transformers_objects import *  # noqa F403
     else:
         from .modular_blocks_vimoo import VimooBlocks
-        from .modular_pipeline import VimooModularPipeline
+        from .modular_blocks_vimoo_lite import VimooLiteBlocks
+        from .modular_pipeline import VimooLiteModularPipeline, VimooModularPipeline
 else:
     import sys
 

@@ -224,6 +224,7 @@ MODULAR_PIPELINE_MAPPING = OrderedDict(
         ("p-image-oss", _create_default_map_fn("PImageOSSModularPipeline")),
         ("ernie-image", _create_default_map_fn("ErnieImageModularPipeline")),
         ("vimoo", _create_default_map_fn("VimooModularPipeline")),
+        ("vimoo-lite", _create_default_map_fn("VimooLiteModularPipeline")),
     ]
 )
 

@@ -41,3 +41,7 @@ Guiders are components in Modular Diffusers that control how the diffusion proce
 ## LTX2Guidance
 
 [[autodoc]] diffusers.guiders.ltx2_guidance.LTX2Guidance
+
+## DualConditionClassifierFreeGuidance
+
+[[autodoc]] diffusers.guiders.dual_condition_guidance.DualConditionClassifierFreeGuidance

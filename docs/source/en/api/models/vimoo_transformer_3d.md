@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License. -->
 
 The diffusion transformer of Vimoo 1.0. It runs joint attention over the video tokens and the condition tokens (text, optional glyph and optional first-frame image tokens), with separate projections and feed-forward networks for each stream. All blocks share one low-rank projection of the timestep embedding for their modulation.
 
-The video input stacks the noisy latents, the conditioning latents and a one-channel conditioning mask. Vimoo 1.0 ships one checkpoint for text-to-video (`transformer`) and one for image-to-video (`transformer_i2v`).
+The video input stacks the noisy latents, the conditioning latents and a one-channel conditioning mask. Vimoo 1.0 ships one checkpoint for text-to-video (`transformer`) and one for image-to-video (`transformer_i2v`). Vimoo 1.0 Lite uses a single checkpoint for both, with `patch_architecture="hidden_merge_split"`.
 
 ```python
 import torch

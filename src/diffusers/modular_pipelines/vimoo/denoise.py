@@ -15,7 +15,7 @@
 import torch
 
 from ...configuration_utils import FrozenDict
-from ...guiders import ClassifierFreeGuidance
+from ...guiders import ClassifierFreeGuidance, DualConditionClassifierFreeGuidance
 from ...models import VimooTransformer3DModel
 from ...schedulers import FlowMatchEulerDiscreteScheduler, UniPCMultistepScheduler
 from ...utils import logging
@@ -418,4 +418,278 @@ class VimooImage2VideoDenoiseStep(VimooDenoiseLoopWrapper):
             " - `VimooLoopBeforeDenoiser`\n"
             " - `VimooImage2VideoLoopDenoiser`\n"
             " - `VimooImage2VideoLoopAfterDenoiser`"
+        )
+
+
+class VimooLiteLoopDenoiser(VimooLoopDenoiser):
+    model_name = "vimoo-lite"
+
+    @property
+    def expected_components(self) -> list[ComponentSpec]:
+        return [
+            ComponentSpec(
+                "guider",
+                ClassifierFreeGuidance,
+                config=FrozenDict({"guidance_scale": 4.0, "guidance_rescale": 0.85}),
+                default_creation_method="from_config",
+            ),
+            ComponentSpec("transformer", VimooTransformer3DModel),
+        ]
+
+
+class VimooLiteImage2VideoLoopDenoiser(ModularPipelineBlocks):
+    model_name = "vimoo-lite"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Step within the denoising loop that predicts the velocity with guidance for Vimoo Lite image-to-video, "
+            "where the first frame and the prompt are guided separately. "
+            "This block should be used to compose the `sub_blocks` attribute of a `LoopSequentialPipelineBlocks` "
+            "object (e.g. `VimooDenoiseLoopWrapper`)"
+        )
+
+    @property
+    def expected_components(self) -> list[ComponentSpec]:
+        return [
+            ComponentSpec(
+                "guider_i2v",
+                DualConditionClassifierFreeGuidance,
+                config=FrozenDict({"guidance_scale": 5.0, "reference_guidance_scale": 3.0, "guidance_rescale": 0.85}),
+                default_creation_method="from_config",
+            ),
+            ComponentSpec("transformer", VimooTransformer3DModel),
+            ComponentSpec("scheduler", FlowMatchEulerDiscreteScheduler),
+        ]
+
+    @property
+    def inputs(self) -> list[InputParam]:
+        return [
+            InputParam.template("attention_kwargs"),
+            InputParam(
+                "num_inference_steps",
+                required=True,
+                type_hint=int,
+                description="The number of denoising steps. Can be generated in set_timesteps step.",
+            ),
+            InputParam.template("prompt_embeds", description="Text embeddings used to guide the video generation."),
+            InputParam(
+                "prompt_embeds_2",
+                type_hint=torch.Tensor,
+                description="Glyph embeddings of the text to render in the video.",
+            ),
+            InputParam.template(
+                "negative_prompt_embeds",
+                description="Negative text embeddings used to guide the video generation.",
+            ),
+            InputParam(
+                "image_embeds",
+                required=True,
+                type_hint=torch.Tensor,
+                description="The SigLIP hidden states of the first frame. Can be generated from the image_encoder step.",
+            ),
+            InputParam(
+                "vision_attention_mask",
+                type_hint=torch.Tensor,
+                description="Boolean mask of `image_embeds`, `False` for tokens to ignore. All tokens are used by default.",
+            ),
+            InputParam(
+                "first_frame_noise",
+                required=True,
+                type_hint=torch.Tensor,
+                description="The initial noise of the first latent frame. Can be generated from a prepare condition step.",
+            ),
+            InputParam(
+                "first_frame_timestep",
+                required=True,
+                type_hint=torch.Tensor,
+                description="The timestep of the first latent frame. Can be generated from the anchor step.",
+            ),
+            InputParam(
+                "fps",
+                type_hint=float,
+                default=24.0,
+                description="The frame rate of the generated video.",
+            ),
+        ]
+
+    @torch.no_grad()
+    def __call__(
+        self, components: VimooModularPipeline, block_state: BlockState, i: int, t: torch.Tensor
+    ) -> tuple[VimooModularPipeline, BlockState]:
+        dtype = components.transformer.dtype
+        latent_model_input = block_state.latent_model_input.to(dtype)
+        batch_size = latent_model_input.shape[0]
+        num_channels = block_state.first_frame_noise.shape[1]
+        timestep = t.expand(batch_size)
+
+        # Without the first frame, the first latent frame is the noise it started from, the conditioning latents and
+        # mask are empty, and the frame sits at the last training timestep.
+        uncond_latent_model_input = latent_model_input.clone()
+        uncond_latent_model_input[:, :num_channels, :1] = block_state.first_frame_noise
+        uncond_latent_model_input[:, num_channels:] = 0
+        uncond_first_frame_timestep = torch.full_like(
+            block_state.first_frame_timestep, components.scheduler.config.num_train_timesteps
+        )
+        vision_attention_mask = block_state.vision_attention_mask
+        if vision_attention_mask is not None:
+            vision_attention_mask = vision_attention_mask.to(latent_model_input.device)
+            if vision_attention_mask.ndim == 1:
+                vision_attention_mask = vision_attention_mask.unsqueeze(0)
+            if vision_attention_mask.ndim != 2:
+                raise ValueError("`vision_attention_mask` must have one row per image or video.")
+            mask_batch_size = vision_attention_mask.shape[0]
+            if not mask_batch_size or batch_size % mask_batch_size:
+                raise ValueError(
+                    f"The batch size of `vision_attention_mask` ({mask_batch_size}) must divide {batch_size}."
+                )
+            if mask_batch_size != batch_size:
+                vision_attention_mask = vision_attention_mask.repeat_interleave(batch_size // mask_batch_size, dim=0)
+
+        # Every tuple is (prompt and first frame, neither, first frame only). Only the prompt has glyph embeddings.
+        guider_inputs = {
+            "hidden_states": (latent_model_input, uncond_latent_model_input, latent_model_input),
+            "encoder_hidden_states": (
+                block_state.prompt_embeds,
+                block_state.negative_prompt_embeds,
+                block_state.negative_prompt_embeds,
+            ),
+            "encoder_hidden_states_2": (block_state.prompt_embeds_2, None, None),
+            "image_embeds": (block_state.image_embeds, None, block_state.image_embeds),
+            "vision_attention_mask": (vision_attention_mask, None, vision_attention_mask),
+            "observed_first_frame_timesteps": (
+                block_state.first_frame_timestep,
+                uncond_first_frame_timestep,
+                block_state.first_frame_timestep,
+            ),
+        }
+
+        components.guider_i2v.set_state(step=i, num_inference_steps=block_state.num_inference_steps, timestep=t)
+        if components.guider_i2v.num_conditions > 1 and block_state.negative_prompt_embeds is None:
+            raise ValueError("`negative_prompt_embeds` is required when guidance is enabled.")
+        guider_state = components.guider_i2v.prepare_inputs(guider_inputs)
+
+        for guider_state_batch in guider_state:
+            components.guider_i2v.prepare_models(components.transformer)
+            try:
+                cond_kwargs = {input_name: getattr(guider_state_batch, input_name) for input_name in guider_inputs}
+                for input_name in ("encoder_hidden_states", "encoder_hidden_states_2", "image_embeds"):
+                    if cond_kwargs[input_name] is not None:
+                        cond_kwargs[input_name] = cond_kwargs[input_name].to(latent_model_input)
+
+                context_name = getattr(guider_state_batch, components.guider_i2v._identifier_key)
+                with components.transformer.cache_context(context_name, timestep=t):
+                    noise_pred = components.transformer(
+                        timestep=timestep,
+                        fps=block_state.fps,
+                        attention_kwargs=block_state.attention_kwargs,
+                        observed_first_frame=True,
+                        return_dict=False,
+                        **cond_kwargs,
+                    )[0]
+                # The first latent frame is given, so the guider only sees the frames to denoise.
+                guider_state_batch.noise_pred = noise_pred[:, :, 1:]
+            finally:
+                components.guider_i2v.cleanup_models(components.transformer)
+
+        # The first latent frame does not move.
+        first_frame_flow = torch.zeros_like(latent_model_input[:, :num_channels, :1])
+        if latent_model_input.shape[2] == 1:
+            block_state.noise_pred = first_frame_flow
+        else:
+            block_state.noise_pred = torch.cat([first_frame_flow, components.guider_i2v(guider_state).pred], dim=2)
+        return components, block_state
+
+
+class VimooLiteLoopAfterDenoiser(VimooLoopAfterDenoiser):
+    model_name = "vimoo-lite"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Step within the denoising loop that updates the latents with the scheduler for Vimoo Lite. "
+            "This block should be used to compose the `sub_blocks` attribute of a `LoopSequentialPipelineBlocks` "
+            "object (e.g. `VimooDenoiseLoopWrapper`)"
+        )
+
+    @property
+    def expected_components(self) -> list[ComponentSpec]:
+        return [ComponentSpec("scheduler", FlowMatchEulerDiscreteScheduler)]
+
+
+class VimooLiteImage2VideoLoopAfterDenoiser(VimooLiteLoopAfterDenoiser):
+    @property
+    def description(self) -> str:
+        return (
+            "Step within the denoising loop that updates the latents with the scheduler for Vimoo Lite image-to-video "
+            "and, after the last step, sets the first latent frame to the first-frame latents. "
+            "This block should be used to compose the `sub_blocks` attribute of a `LoopSequentialPipelineBlocks` "
+            "object (e.g. `VimooDenoiseLoopWrapper`)"
+        )
+
+    @property
+    def inputs(self) -> list[InputParam]:
+        return [
+            InputParam(
+                "condition_latents",
+                required=True,
+                type_hint=torch.Tensor,
+                description="The conditioning latents and mask. Can be generated from a prepare condition step.",
+            ),
+            InputParam(
+                "num_inference_steps",
+                required=True,
+                type_hint=int,
+                description="The number of denoising steps. Can be generated in set_timesteps step.",
+            ),
+        ]
+
+    @torch.no_grad()
+    def __call__(
+        self, components: VimooModularPipeline, block_state: BlockState, i: int, t: torch.Tensor
+    ) -> tuple[VimooModularPipeline, BlockState]:
+        components, block_state = super().__call__(components, block_state, i, t)
+
+        # The first latent frame kept its low noise level over the loop, the video starts with the clean first frame.
+        if i == block_state.num_inference_steps - 1:
+            latents = block_state.latents
+            latents[:, :, :1] = block_state.condition_latents[:, : latents.shape[1], :1]
+        return components, block_state
+
+
+class VimooLiteDenoiseStep(VimooDenoiseLoopWrapper):
+    model_name = "vimoo-lite"
+    block_classes = [VimooLoopBeforeDenoiser, VimooLiteLoopDenoiser, VimooLiteLoopAfterDenoiser]
+    block_names = ["before_denoiser", "denoiser", "after_denoiser"]
+
+    @property
+    def description(self) -> str:
+        return (
+            "Denoise step that iteratively denoises the latents for Vimoo Lite text-to-video.\n"
+            "Its loop logic is defined in `VimooDenoiseLoopWrapper.__call__` method.\n"
+            "At each iteration, it runs blocks defined in `sub_blocks` sequentially:\n"
+            " - `VimooLoopBeforeDenoiser`\n"
+            " - `VimooLiteLoopDenoiser`\n"
+            " - `VimooLiteLoopAfterDenoiser`"
+        )
+
+
+class VimooLiteImage2VideoDenoiseStep(VimooDenoiseLoopWrapper):
+    model_name = "vimoo-lite"
+    block_classes = [
+        VimooLoopBeforeDenoiser,
+        VimooLiteImage2VideoLoopDenoiser,
+        VimooLiteImage2VideoLoopAfterDenoiser,
+    ]
+    block_names = ["before_denoiser", "denoiser", "after_denoiser"]
+
+    @property
+    def description(self) -> str:
+        return (
+            "Denoise step that iteratively denoises the latents for Vimoo Lite image-to-video.\n"
+            "Its loop logic is defined in `VimooDenoiseLoopWrapper.__call__` method.\n"
+            "At each iteration, it runs blocks defined in `sub_blocks` sequentially:\n"
+            " - `VimooLoopBeforeDenoiser`\n"
+            " - `VimooLiteImage2VideoLoopDenoiser`\n"
+            " - `VimooLiteImage2VideoLoopAfterDenoiser`"
         )

@@ -107,8 +107,7 @@ _SHARED_INPUTS = {
 }
 
 
-@pytest.fixture(scope="module")
-def tiny_vimoo_repo(tmp_path_factory):
+def get_tiny_vimoo_components(tmp_path_factory):
     tokenizer_dir = tmp_path_factory.mktemp("qwen-tokenizer")
     vocab = {token: i for i, token in enumerate(["<|endoftext|>", *sorted(ByteLevel.alphabet())])}
     BPE(vocab, []).save(str(tokenizer_dir))
@@ -170,21 +169,30 @@ def tiny_vimoo_repo(tmp_path_factory):
         "mlp_width_ratio": 2,
         "block_modulation_rank": 8,
     }
+    components = {
+        "text_encoder": text_encoder,
+        "tokenizer": tokenizer,
+        "text_encoder_2": text_encoder_2,
+        "tokenizer_2": tokenizer_2,
+        "vision_encoder": vision_encoder,
+        "image_processor": SiglipImageProcessor(size={"height": 16, "width": 16}),
+        "vae": vae,
+    }
+    return components, transformer_config
+
+
+@pytest.fixture(scope="module")
+def tiny_vimoo_repo(tmp_path_factory):
+    components, transformer_config = get_tiny_vimoo_components(tmp_path_factory)
     torch.manual_seed(0)
     transformer = VimooTransformer3DModel(**transformer_config)
     torch.manual_seed(1)
     transformer_i2v = VimooTransformer3DModel(**transformer_config)
     pipe = VimooBlocks().init_pipeline()
     pipe.update_components(
+        **components,
         transformer=transformer,
         transformer_i2v=transformer_i2v,
-        text_encoder=text_encoder,
-        tokenizer=tokenizer,
-        text_encoder_2=text_encoder_2,
-        tokenizer_2=tokenizer_2,
-        vision_encoder=vision_encoder,
-        image_processor=SiglipImageProcessor(size={"height": 16, "width": 16}),
-        vae=vae,
         scheduler=UniPCMultistepScheduler(use_flow_sigmas=True, flow_shift=12.0, prediction_type="flow_prediction"),
         scheduler_i2v=FlowMatchEulerDiscreteScheduler(shift=6.0),
     )

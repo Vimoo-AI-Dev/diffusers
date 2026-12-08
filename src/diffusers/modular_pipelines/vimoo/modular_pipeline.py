@@ -87,3 +87,19 @@ class VimooModularPipeline(ModularPipeline):
     def text_encoder_num_hidden_layers_to_skip(self):
         r"""Vimoo conditions on `hidden_states[-3]` of the text encoder, i.e. it skips the last two layers."""
         return 2
+
+
+class VimooLiteModularPipeline(VimooModularPipeline):
+    """
+    A ModularPipeline for Vimoo 1.0 Lite: text-to-video, and image-to-video from a first frame, with one transformer.
+
+    ```py
+    import torch
+    from diffusers import ModularPipeline
+
+    pipe = ModularPipeline.from_pretrained("Vimoo-AI/Vimoo-1.0-Lite-Diffusers")
+    pipe.load_components(dtype=torch.bfloat16)
+    ```
+    """
+
+    default_blocks_name = "VimooLiteBlocks"

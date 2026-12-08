@@ -60,6 +60,14 @@ VIMOO_I2V_DEFAULT_NEGATIVE_PROMPT = (
     "people in the background, walking backwards"
 )
 
+# The negative prompt Vimoo 1.0 Lite was released with, for both text-to-video and image-to-video.
+VIMOO_LITE_DEFAULT_NEGATIVE_PROMPT = (
+    "oversaturated colors, overexposed, static, blurry details, subtitles, style, artwork, painting, still image, "
+    "grayish overall tone, worst quality, low quality, JPEG artifacts, ugly, mutilated, extra fingers, poorly drawn "
+    "hands, poorly drawn face, deformed, disfigured, malformed limbs, fused fingers, motionless scene, cluttered "
+    "background, three legs, many people in the background, walking backwards"
+)
+
 
 def get_vimoo_prompt_embeds(
     text_encoder: Qwen2_5_VLTextModel,
@@ -244,6 +252,26 @@ class VimooImage2VideoTextEncoderStep(VimooTextEncoderStep):
             "optionally encodes quoted text to render in the video with ByT5 when `text_encoder_2` and `tokenizer_2` "
             "are loaded."
         )
+
+
+class VimooLiteTextEncoderStep(VimooTextEncoderStep):
+    model_name = "vimoo-lite"
+    default_negative_prompt = VIMOO_LITE_DEFAULT_NEGATIVE_PROMPT
+
+    @property
+    def description(self) -> str:
+        return (
+            "Text encoder step for Vimoo Lite that encodes the prompt and the negative prompt with Qwen2.5-VL, and "
+            "optionally encodes quoted text to render in the video with ByT5 when `text_encoder_2` and `tokenizer_2` "
+            "are loaded."
+        )
+
+    @property
+    def inputs(self) -> list[InputParam]:
+        return [
+            InputParam.template("max_sequence_length", default=1400) if param.name == "max_sequence_length" else param
+            for param in super().inputs
+        ]
 
 
 def resize_and_center_crop(image: PIL.Image.Image, height: int, width: int) -> PIL.Image.Image:

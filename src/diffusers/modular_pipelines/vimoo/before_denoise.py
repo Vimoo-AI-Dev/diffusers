@@ -454,3 +454,126 @@ class VimooImage2VideoPrepareConditionLatentsStep(ModularPipelineBlocks):
 
         self.set_block_state(state, block_state)
         return components, state
+
+
+class VimooLiteSetTimestepsStep(ModularPipelineBlocks):
+    model_name = "vimoo-lite"
+    # The standard deviation of the logit-normal distribution the default sigmas are quantiles of.
+    schedule_std = 2.5
+
+    @property
+    def expected_components(self) -> list[ComponentSpec]:
+        return [ComponentSpec("scheduler", FlowMatchEulerDiscreteScheduler)]
+
+    @property
+    def description(self) -> str:
+        return "Step that sets the scheduler's timesteps for Vimoo Lite inference."
+
+    @property
+    def inputs(self) -> list[InputParam]:
+        return [
+            InputParam.template("num_inference_steps", default=50),
+            InputParam.template("sigmas"),
+        ]
+
+    @property
+    def intermediate_outputs(self) -> list[OutputParam]:
+        return [
+            OutputParam("timesteps", type_hint=torch.Tensor, description="The timesteps to denoise over."),
+            OutputParam("num_inference_steps", type_hint=int, description="The number of denoising steps."),
+        ]
+
+    @torch.no_grad()
+    def __call__(
+        self, components: VimooModularPipeline, state: PipelineState
+    ) -> tuple[VimooModularPipeline, PipelineState]:
+        block_state = self.get_block_state(state)
+        device = components._execution_device
+        scheduler = components.scheduler
+
+        # Vimoo Lite samples on evenly spaced quantiles of a logit-normal distribution, from 1 down to (excluding) 0,
+        # then shifted by the scheduler.
+        sigmas = block_state.sigmas
+        if sigmas is None:
+            quantiles = torch.linspace(1.0, 0.0, block_state.num_inference_steps + 1, dtype=torch.float64)[:-1]
+            sigmas = torch.sigmoid(self.schedule_std * torch.special.ndtri(quantiles)).numpy()
+        scheduler.set_timesteps(sigmas=sigmas, device=device)
+        block_state.timesteps = scheduler.timesteps
+        block_state.num_inference_steps = len(block_state.timesteps)
+
+        self.set_block_state(state, block_state)
+        return components, state
+
+
+class VimooLiteImage2VideoAnchorStep(ModularPipelineBlocks):
+    model_name = "vimoo-lite"
+
+    @property
+    def expected_components(self) -> list[ComponentSpec]:
+        return [ComponentSpec("scheduler", FlowMatchEulerDiscreteScheduler)]
+
+    @property
+    def description(self) -> str:
+        return (
+            "Step that anchors the first latent frame for Vimoo Lite image-to-video: the frame is set to the "
+            "first-frame latents at the low noise level `i2v_anchor_tau`, which it keeps over the denoising loop."
+        )
+
+    @property
+    def inputs(self) -> list[InputParam]:
+        return [
+            InputParam("latents", required=True, type_hint=torch.Tensor, description="The initial noise latents."),
+            InputParam(
+                "condition_latents",
+                required=True,
+                type_hint=torch.Tensor,
+                description="The conditioning latents and mask. Can be generated from a prepare condition step.",
+            ),
+            InputParam(
+                "first_frame_noise",
+                required=True,
+                type_hint=torch.Tensor,
+                description="The initial noise of the first latent frame. Can be generated from a prepare condition step.",
+            ),
+            InputParam(
+                "i2v_anchor_tau",
+                type_hint=float,
+                default=0.001,
+                description="The noise level in `[0, 1]` the first latent frame is kept at while denoising.",
+            ),
+        ]
+
+    @property
+    def intermediate_outputs(self) -> list[OutputParam]:
+        return [
+            OutputParam(
+                "latents",
+                type_hint=torch.Tensor,
+                description="The initial latents, with the first latent frame set to the noised first-frame latents.",
+            ),
+            OutputParam(
+                "first_frame_timestep",
+                type_hint=torch.Tensor,
+                description="The timestep of the first latent frame, of shape `(batch_size,)`.",
+            ),
+        ]
+
+    @torch.no_grad()
+    def __call__(
+        self, components: VimooModularPipeline, state: PipelineState
+    ) -> tuple[VimooModularPipeline, PipelineState]:
+        block_state = self.get_block_state(state)
+        tau = block_state.i2v_anchor_tau
+        if not 0.0 <= tau <= 1.0:
+            raise ValueError(f"`i2v_anchor_tau` has to be in [0, 1], got {tau}.")
+
+        latents = block_state.latents
+        image_latents = block_state.condition_latents[:, : latents.shape[1], :1]
+        first_frame = (1 - tau) * image_latents + tau * block_state.first_frame_noise
+        block_state.latents = torch.cat([first_frame, latents[:, :, 1:]], dim=2)
+        block_state.first_frame_timestep = latents.new_full(
+            (latents.shape[0],), tau * components.scheduler.config.num_train_timesteps
+        )
+
+        self.set_block_state(state, block_state)
+        return components, state

@@ -201,7 +201,7 @@ class BaseGuidance(ConfigMixin, PushToHubMixin):
     @classmethod
     def _prepare_batch(
         cls,
-        data: dict[str, tuple[torch.Tensor, torch.Tensor]],
+        data: dict[str, torch.Tensor | tuple[torch.Tensor | None, ...]],
         tuple_index: int,
         identifier: str,
     ) -> "BlockState":
@@ -240,7 +240,7 @@ class BaseGuidance(ConfigMixin, PushToHubMixin):
     @classmethod
     def _prepare_batch_from_block_state(
         cls,
-        input_fields: dict[str, str | tuple[str, str]],
+        input_fields: dict[str, str | tuple[str | None, ...]],
         data: "BlockState",
         tuple_index: int,
         identifier: str,
@@ -273,7 +273,8 @@ class BaseGuidance(ConfigMixin, PushToHubMixin):
                 if isinstance(value, str):
                     data_batch[key] = getattr(data, value)
                 elif isinstance(value, tuple):
-                    data_batch[key] = getattr(data, value[tuple_index])
+                    field = value[tuple_index]
+                    data_batch[key] = getattr(data, field) if field is not None else None
                 else:
                     # We've already checked that value is a string or a tuple of strings with length 2
                     pass
